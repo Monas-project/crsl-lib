@@ -136,7 +136,7 @@ where
     /// parent. One head means the history is linear at the tip; more means
     /// concurrent versions are waiting to be merged.
     pub fn heads(&self, genesis: &Cid) -> Result<Vec<Cid>> {
-        self.find_heads(genesis)
+        self.dag.heads(genesis).map_err(CrdtError::Graph)
     }
 
     /// Merge concurrent heads now, and return the resulting single head.
@@ -157,8 +157,8 @@ where
         let batch_guard = Self::begin_shared_batch(&shared)?;
         let mut pending_nodes: Vec<PendingNode> = Vec::new();
 
-        let merged = match self.check_and_merge(genesis, &mut pending_nodes) {
-            Ok(merged) => merged,
+        let converged = match self.converge_heads(genesis, &mut pending_nodes) {
+            Ok(converged) => converged,
             Err(err) => {
                 self.rollback_pending_nodes(&pending_nodes);
                 return Err(err);
@@ -168,10 +168,7 @@ where
             self.rollback_pending_nodes(&pending_nodes);
             return Err(CrdtError::Storage(status));
         }
-        match merged {
-            Some(cid) => Ok(Some(cid)),
-            None => self.dag.calculate_latest(genesis).map_err(CrdtError::Graph),
-        }
+        Ok(converged)
     }
 
     /// Convenience wrapper around `DagGraph::get_genesis`
@@ -357,8 +354,7 @@ where
             OperationType::Update(_) | OperationType::Delete => {
                 if op.parents.is_empty() {
                     let merged_head = self
-                        .check_and_merge(&op.genesis, pending_nodes)?
-                        .or_else(|| self.dag.calculate_latest(&op.genesis).ok().flatten())
+                        .converge_heads(&op.genesis, pending_nodes)?
                         .ok_or_else(|| {
                             CrdtError::Internal(format!(
                                 "No head available for genesis {} to attach operation",
@@ -373,7 +369,7 @@ where
             }
             OperationType::Merge(_) => {
                 if op.parents.is_empty() {
-                    op.parents = self.find_heads(&op.genesis)?;
+                    op.parents = self.heads(&op.genesis)?;
                 }
                 self.validate_parent_genesis(&op.genesis, &op.parents)?;
             }
@@ -561,15 +557,17 @@ where
         Ok(())
     }
 
-    fn check_and_merge(
+    /// Returns the single head of a content, merging concurrent heads first
+    /// when there are several. `None` means the content has no versions.
+    fn converge_heads(
         &mut self,
         genesis: &Cid,
         pending_nodes: &mut Vec<PendingNode>,
     ) -> Result<Option<Cid>> {
-        let heads = self.find_heads(genesis)?;
+        let heads = self.heads(genesis)?;
 
         if heads.len() <= 1 {
-            return Ok(None);
+            return Ok(heads.first().copied());
         }
 
         let genesis_node = self
@@ -629,34 +627,6 @@ where
         pending_nodes.push(pending);
 
         Ok(Some(merge_cid))
-    }
-
-    fn find_heads(&self, genesis: &Cid) -> Result<Vec<Cid>> {
-        let nodes = self
-            .dag
-            .get_nodes_by_genesis(genesis)
-            .map_err(CrdtError::Graph)?;
-        if nodes.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let node_set: HashSet<Cid> = nodes.iter().copied().collect();
-        let mut parents_within = HashSet::new();
-
-        for cid in &nodes {
-            if let Some(node) = self.dag.get_node(cid).map_err(CrdtError::Graph)? {
-                for parent in node.parents() {
-                    if node_set.contains(parent) {
-                        parents_within.insert(*parent);
-                    }
-                }
-            }
-        }
-
-        Ok(nodes
-            .into_iter()
-            .filter(|cid| !parents_within.contains(cid))
-            .collect())
     }
 
     fn validate_policy_binding(
@@ -746,7 +716,7 @@ mod tests {
     use crate::graph::error::GraphError;
     use crate::graph::storage::LeveldbNodeStorage;
     use rusty_leveldb::{Status, StatusCode};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tempfile::tempdir;
     use ulid::Ulid;
 
@@ -901,6 +871,103 @@ mod tests {
         fn shared_leveldb(&self) -> Option<Arc<SharedLeveldb>> {
             self.inner.shared_leveldb()
         }
+    }
+
+    /// Counts full node scans so tests can pin how often a code path walks the whole DB.
+    struct ScanCountingNodeStorage<S> {
+        inner: S,
+        scans: Arc<AtomicUsize>,
+    }
+
+    impl<S, P, M> NodeStorage<P, M> for ScanCountingNodeStorage<S>
+    where
+        S: NodeStorage<P, M>,
+        P: Send + Sync,
+        M: Send + Sync,
+    {
+        fn get(&self, content_id: &Cid) -> crate::graph::error::Result<Option<Node<P, M>>> {
+            self.inner.get(content_id)
+        }
+
+        fn put(&self, node: &Node<P, M>) -> crate::graph::error::Result<()> {
+            self.inner.put(node)
+        }
+
+        fn delete(&self, content_id: &Cid) -> crate::graph::error::Result<()> {
+            self.inner.delete(content_id)
+        }
+
+        fn get_node_map(&self) -> crate::graph::error::Result<HashMap<Cid, Vec<Cid>>> {
+            self.scans.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_node_map()
+        }
+    }
+
+    impl<S> SharedLeveldbAccess for ScanCountingNodeStorage<S>
+    where
+        S: SharedLeveldbAccess,
+    {
+        fn shared_leveldb(&self) -> Option<Arc<SharedLeveldb>> {
+            self.inner.shared_leveldb()
+        }
+    }
+
+    type ScanCountingRepo = Repo<
+        LeveldbStorage<Cid, TestPayload>,
+        ScanCountingNodeStorage<LeveldbNodeStorage<TestPayload, ContentMetadata>>,
+        TestPayload,
+    >;
+
+    fn setup_scan_counting_repo() -> (ScanCountingRepo, Arc<AtomicUsize>, tempfile::TempDir) {
+        let dir = tempdir().unwrap();
+        let shared = SharedLeveldb::open(dir.path().join("store")).unwrap();
+        let scans = Arc::new(AtomicUsize::new(0));
+        let node_storage = ScanCountingNodeStorage {
+            inner: LeveldbNodeStorage::new(shared.clone()),
+            scans: scans.clone(),
+        };
+        let repo = Repo::new(
+            CrdtState::new(LeveldbStorage::new(shared)),
+            DagGraph::new(node_storage),
+        );
+        (repo, scans, dir)
+    }
+
+    fn create_scan_counted_content(repo: &mut ScanCountingRepo) -> Cid {
+        let placeholder = Cid::new_v1(
+            0x55,
+            multihash::Multihash::<64>::wrap(0x12, b"scan-count").unwrap(),
+        );
+        repo.commit_operation(make_test_operation(
+            placeholder,
+            OperationType::Create(TestPayload("v1".to_string())),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn update_without_parents_scans_nodes_once() {
+        let (mut repo, scans, _dir) = setup_scan_counting_repo();
+        let genesis = create_scan_counted_content(&mut repo);
+        scans.store(0, Ordering::SeqCst);
+
+        repo.commit_operation(make_test_operation(
+            genesis,
+            OperationType::Update(TestPayload("v2".to_string())),
+        ))
+        .unwrap();
+
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn merge_heads_with_single_head_scans_nodes_once() {
+        let (mut repo, scans, _dir) = setup_scan_counting_repo();
+        let genesis = create_scan_counted_content(&mut repo);
+        scans.store(0, Ordering::SeqCst);
+
+        assert_eq!(repo.merge_heads(&genesis).unwrap(), Some(genesis));
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1119,7 +1186,7 @@ mod tests {
         branch2.parents.push(genesis);
         let branch2_cid = repo.commit_operation(branch2).unwrap();
 
-        let original_heads = repo.find_heads(&genesis).unwrap();
+        let original_heads = repo.heads(&genesis).unwrap();
         assert_eq!(original_heads.len(), 2);
         assert!(original_heads.contains(&branch1_cid));
         assert!(original_heads.contains(&branch2_cid));
@@ -1138,7 +1205,7 @@ mod tests {
             other => panic!("unexpected error: {other:?}"),
         }
 
-        let heads_after = repo.find_heads(&genesis).unwrap();
+        let heads_after = repo.heads(&genesis).unwrap();
         assert_eq!(heads_after.len(), 2);
         assert!(heads_after.contains(&branch1_cid));
         assert!(heads_after.contains(&branch2_cid));
@@ -1273,7 +1340,7 @@ mod tests {
         let node_b = repo.dag.get_node(&child_b_cid).unwrap().expect("child_b");
         assert_eq!(node_b.parents(), &[genesis]);
 
-        let heads = repo.find_heads(&genesis).unwrap();
+        let heads = repo.heads(&genesis).unwrap();
         assert_eq!(heads.len(), 2);
         assert!(heads.contains(&child_a_cid));
         assert!(heads.contains(&child_b_cid));
@@ -1517,7 +1584,7 @@ mod tests {
             .any(|op| matches!(op.kind, OperationType::Merge(_))));
 
         // After auto-merge, the content should converge to a single head
-        let heads_after_merge = repo.find_heads(&genesis).unwrap();
+        let heads_after_merge = repo.heads(&genesis).unwrap();
         assert_eq!(heads_after_merge.len(), 1);
         assert!(!heads_after_merge.contains(&branch1_cid));
         assert!(!heads_after_merge.contains(&branch2_cid));
@@ -1744,7 +1811,7 @@ mod tests {
             make_test_operation(genesis, OperationType::Update(TestPayload("latest".into())));
         let latest_cid = repo.commit_operation(latest_op).unwrap();
 
-        let heads = repo.find_heads(&genesis).unwrap();
+        let heads = repo.heads(&genesis).unwrap();
         assert_eq!(heads.len(), 1);
         assert_eq!(heads[0], latest_cid);
 

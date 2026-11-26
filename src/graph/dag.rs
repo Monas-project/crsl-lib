@@ -446,49 +446,52 @@ where
     ///
     /// Returns an error if node retrieval fails or an internal error occurs.
     pub fn calculate_latest(&self, genesis_id: &Cid) -> Result<Option<Cid>> {
-        let nodes = self.get_nodes_by_genesis(genesis_id)?;
-        if nodes.is_empty() {
-            return Ok(None);
+        let mut latest: Option<(Cid, u64)> = None;
+        for cid in self.heads(genesis_id)? {
+            let Some(node) = self.storage.get(&cid)? else {
+                continue;
+            };
+            let timestamp = node.timestamp();
+            let is_newer = match latest {
+                Some((_, best)) => timestamp > best,
+                None => true,
+            };
+            if is_newer {
+                latest = Some((cid, timestamp));
+            }
         }
-        if nodes.len() == 1 {
-            return Ok(Some(nodes[0]));
-        }
-        let has_children = self.collect_nodes_with_children(&nodes)?;
-        let mut leaf_nodes = self.collect_leaf_nodes(&nodes, &has_children)?;
-        leaf_nodes.sort_by_key(|(_, timestamp)| std::cmp::Reverse(*timestamp));
-        Ok(leaf_nodes.first().map(|(cid, _)| *cid))
+        Ok(latest.map(|(cid, _)| cid))
     }
 
-    // Returns the set of nodes (CIDs) that are referenced as parents (i.e., nodes that have children) among the given versions.
-    fn collect_nodes_with_children(&self, nodes: &[Cid]) -> Result<HashSet<Cid>> {
-        let mut has_children = HashSet::new();
-        for &node_cid in nodes {
-            if let Some(node) = self.storage.get(&node_cid)? {
-                for parent_cid in node.parents() {
-                    if nodes.contains(parent_cid) {
-                        has_children.insert(*parent_cid);
+    /// Returns the heads of a genesis series: every node that no other node
+    /// in the same series names as a parent.
+    ///
+    /// # Arguments
+    ///
+    /// * `genesis_id` - The CID of the genesis node
+    ///
+    /// # Returns
+    ///
+    /// * `Vec<Cid>` - The head CIDs, empty if the series has no nodes
+    pub fn heads(&self, genesis_id: &Cid) -> Result<Vec<Cid>> {
+        let nodes = self.get_nodes_by_genesis(genesis_id)?;
+        let node_set: HashSet<Cid> = nodes.iter().copied().collect();
+        let mut parents_within = HashSet::new();
+
+        for cid in &nodes {
+            if let Some(node) = self.storage.get(cid)? {
+                for parent in node.parents() {
+                    if node_set.contains(parent) {
+                        parents_within.insert(*parent);
                     }
                 }
             }
         }
-        Ok(has_children)
-    }
 
-    // Returns a list of leaf nodes (nodes without children) and their timestamps among the given versions.
-    fn collect_leaf_nodes(
-        &self,
-        nodes: &[Cid],
-        has_children: &HashSet<Cid>,
-    ) -> Result<Vec<(Cid, u64)>> {
-        let mut leaf_nodes = Vec::new();
-        for &node_cid in nodes {
-            if !has_children.contains(&node_cid) {
-                if let Some(node) = self.storage.get(&node_cid)? {
-                    leaf_nodes.push((node_cid, node.timestamp()));
-                }
-            }
-        }
-        Ok(leaf_nodes)
+        Ok(nodes
+            .into_iter()
+            .filter(|cid| !parents_within.contains(cid))
+            .collect())
     }
 }
 
@@ -1014,6 +1017,43 @@ mod tests {
         let non_existent_cid = create_test_content_id(b"non_existent");
         let result = dag.calculate_latest(&non_existent_cid).unwrap();
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn test_heads_linear_history() {
+        let mut storage = MockStorage::new();
+        let genesis_cid = create_test_content_id(b"genesis");
+        let v1_cid = create_test_content_id(b"v1");
+        let v2_cid = create_test_content_id(b"v2");
+        storage.setup_graph(&[(genesis_cid, v1_cid), (v1_cid, v2_cid)]);
+        let dag = DagGraph::<MockStorage, String, BTreeMap<String, String>>::new(storage);
+
+        assert_eq!(dag.heads(&genesis_cid).unwrap(), vec![v2_cid]);
+    }
+
+    #[test]
+    fn test_heads_branched_history() {
+        let mut storage = MockStorage::new();
+        let genesis_cid = create_test_content_id(b"genesis");
+        let v1_cid = create_test_content_id(b"v1");
+        let v2a_cid = create_test_content_id(b"v2a");
+        let v2b_cid = create_test_content_id(b"v2b");
+        storage.setup_graph(&[(genesis_cid, v1_cid), (v1_cid, v2a_cid), (v1_cid, v2b_cid)]);
+        let dag = DagGraph::<MockStorage, String, BTreeMap<String, String>>::new(storage);
+
+        let mut heads = dag.heads(&genesis_cid).unwrap();
+        heads.sort();
+        let mut expected = vec![v2a_cid, v2b_cid];
+        expected.sort();
+        assert_eq!(heads, expected);
+    }
+
+    #[test]
+    fn test_heads_nonexistent_genesis() {
+        let dag = TestDag::new(MockStorage::new());
+        let non_existent_cid = create_test_content_id(b"non_existent");
+
+        assert!(dag.heads(&non_existent_cid).unwrap().is_empty());
     }
 
     #[test]
