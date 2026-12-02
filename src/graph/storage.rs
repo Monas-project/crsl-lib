@@ -2,17 +2,32 @@ use crate::dasl::node::Node;
 use crate::graph::error::{GraphError, Result};
 use crate::storage::{SharedLeveldb, SharedLeveldbAccess};
 use cid::Cid;
-use rusty_leveldb::LdbIterator;
-use std::collections::HashMap;
+use rusty_leveldb::{LdbIterator, WriteBatch};
 use std::path::Path;
 use std::sync::Arc;
+
+/// LevelDB namespace for node bodies: `0x10 | node_cid`.
+pub(crate) const NODE_KEY_PREFIX: u8 = 0x10;
+/// LevelDB namespace for the per-genesis index: `0x11 | genesis_cid | node_cid`.
+/// CID bytes are self-delimiting, so one genesis never matches as a prefix of another.
+pub(crate) const GENESIS_INDEX_PREFIX: u8 = 0x11;
+
+/// The ancestry facts of a node: enough to find heads and the latest
+/// version without decoding the payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeSummary {
+    pub cid: Cid,
+    pub parents: Vec<Cid>,
+    pub timestamp: u64,
+}
 
 /// Minimal interface required for persisting DAG nodes.
 pub trait NodeStorage<P, M>: Send + Sync {
     fn get(&self, content_id: &Cid) -> Result<Option<Node<P, M>>>;
     fn put(&self, node: &Node<P, M>) -> Result<()>;
     fn delete(&self, content_id: &Cid) -> Result<()>;
-    fn get_node_map(&self) -> Result<HashMap<Cid, Vec<Cid>>>;
+    /// Summaries of every node in the series of `genesis`, the genesis node included.
+    fn summaries_by_genesis(&self, genesis: &Cid) -> Result<Vec<NodeSummary>>;
 }
 
 /// [`NodeStorage`] implementation backed by a shared LevelDB instance.
@@ -45,37 +60,48 @@ impl<P, M> LeveldbNodeStorage<P, M> {
         }
     }
 
-    /// Builds the LevelDB key for nodes, prefixed with the `0x10` namespace.
+    /// Builds the LevelDB key for a node body.
     fn make_key(cid: &Cid) -> Vec<u8> {
-        let mut v = Vec::with_capacity(1 + cid.to_bytes().len());
-        v.push(0x10);
+        let mut v = vec![NODE_KEY_PREFIX];
         v.extend_from_slice(&cid.to_bytes());
         v
     }
 
-    /// Writes either into the active batch, or directly into the DB if no batch is active.
-    fn write_bytes(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        if self
-            .shared
-            .with_active_batch(|batch| batch.put(key, value))
-            .is_none()
-        {
-            self.shared
-                .db()
-                .put(key, value)
-                .map_err(GraphError::Storage)?;
-        }
-        Ok(())
+    fn genesis_index_prefix(genesis: &Cid) -> Vec<u8> {
+        let mut v = vec![GENESIS_INDEX_PREFIX];
+        v.extend_from_slice(&genesis.to_bytes());
+        v
     }
 
-    /// Deletes the given key, falling back to the DB when no batch is active.
-    fn delete_key(&self, key: &[u8]) -> Result<()> {
-        if self
-            .shared
-            .with_active_batch(|batch| batch.delete(key))
-            .is_none()
-        {
-            self.shared.db().delete(key).map_err(GraphError::Storage)?;
+    /// A genesis node has no `genesis` field and is indexed under its own CID.
+    fn genesis_index_key(node_cid: &Cid, node_genesis: Option<Cid>) -> Vec<u8> {
+        let mut v = Self::genesis_index_prefix(&node_genesis.unwrap_or(*node_cid));
+        v.extend_from_slice(&node_cid.to_bytes());
+        v
+    }
+
+    fn encode_summary_value(parents: &[Cid], timestamp: u64) -> Result<Vec<u8>> {
+        serde_cbor::to_vec(&(parents, timestamp))
+            .map_err(|e| GraphError::NodeOperation(e.to_string()))
+    }
+
+    fn decode_summary_value(raw: &[u8]) -> Result<(Vec<Cid>, u64)> {
+        serde_cbor::from_slice(raw).map_err(|e| GraphError::NodeOperation(e.to_string()))
+    }
+
+    /// Applies the edits together: into the active batch if there is one,
+    /// otherwise as a single atomic LevelDB write.
+    fn write_atomically<F>(&self, edits: F) -> Result<()>
+    where
+        F: Fn(&mut WriteBatch),
+    {
+        if self.shared.with_active_batch(&edits).is_none() {
+            let mut batch = WriteBatch::default();
+            edits(&mut batch);
+            self.shared
+                .db()
+                .write(batch, false)
+                .map_err(GraphError::Storage)?;
         }
         Ok(())
     }
@@ -104,6 +130,8 @@ where
         }
     }
 
+    /// Writes the body and its genesis index entry together. The index value
+    /// is derived here and nowhere else, so it cannot drift from the body.
     fn put(&self, node: &Node<P, M>) -> Result<()> {
         let bytes = node
             .to_bytes()
@@ -111,33 +139,49 @@ where
         let cid = node
             .content_id()
             .map_err(|e| GraphError::NodeOperation(e.to_string()))?;
-        let key = Self::make_key(&cid);
-        self.write_bytes(&key, &bytes)
+        let body_key = Self::make_key(&cid);
+        let index_key = Self::genesis_index_key(&cid, node.genesis);
+        let index_value = Self::encode_summary_value(node.parents(), node.timestamp())?;
+        self.write_atomically(|batch| {
+            batch.put(&body_key, &bytes);
+            batch.put(&index_key, &index_value);
+        })
     }
 
     fn delete(&self, cid: &Cid) -> Result<()> {
-        let key = Self::make_key(cid);
-        self.delete_key(&key)
+        let body_key = Self::make_key(cid);
+        let index_key = self
+            .get(cid)?
+            .map(|node| Self::genesis_index_key(cid, node.genesis));
+        self.write_atomically(|batch| {
+            batch.delete(&body_key);
+            if let Some(index_key) = &index_key {
+                batch.delete(index_key);
+            }
+        })
     }
 
-    /// Walks all nodes and constructs an adjacency map (parent → children).
-    fn get_node_map(&self) -> Result<HashMap<Cid, Vec<Cid>>> {
-        let mut node_map = HashMap::new();
+    fn summaries_by_genesis(&self, genesis: &Cid) -> Result<Vec<NodeSummary>> {
+        let prefix = Self::genesis_index_prefix(genesis);
         let mut iter = self.shared.db().new_iter().map_err(GraphError::Storage)?;
-        iter.seek_to_first();
+        iter.seek(&prefix);
+        let mut summaries = Vec::new();
 
         while let Some((key, value)) = iter.current() {
-            if !key.is_empty() && key[0] == 0x10 {
-                let node = Node::<P, M>::from_bytes(&value)
-                    .map_err(|e| GraphError::NodeOperation(e.to_string()))?;
-                let node_cid = node
-                    .content_id()
-                    .map_err(|e| GraphError::NodeOperation(e.to_string()))?;
-                node_map.insert(node_cid, node.parents().to_vec());
-            }
+            let Some(node_bytes) = key.strip_prefix(prefix.as_slice()) else {
+                break;
+            };
+            let cid =
+                Cid::try_from(node_bytes).map_err(|e| GraphError::NodeOperation(e.to_string()))?;
+            let (parents, timestamp) = Self::decode_summary_value(&value)?;
+            summaries.push(NodeSummary {
+                cid,
+                parents,
+                timestamp,
+            });
             iter.advance();
         }
-        Ok(node_map)
+        Ok(summaries)
     }
 }
 
@@ -244,5 +288,103 @@ mod tests {
         let cid = node.content_id().unwrap();
 
         assert!(storage.get(&cid).unwrap().is_none());
+    }
+
+    fn put_child(
+        storage: &LeveldbNodeStorage<String, String>,
+        parent: Cid,
+        genesis: Cid,
+        timestamp: u64,
+    ) -> Cid {
+        let child = Node::new_child(
+            "child".to_string(),
+            vec![parent],
+            genesis,
+            timestamp,
+            "metadata".to_string(),
+        );
+        storage.put(&child).unwrap();
+        child.content_id().unwrap()
+    }
+
+    #[test]
+    fn test_summaries_by_genesis_returns_only_its_series() {
+        let temp_dir = tempdir().unwrap();
+        let storage = LeveldbNodeStorage::<String, String>::open(temp_dir.path());
+        let genesis_a = Node::new_genesis("a".to_string(), 1, "metadata".to_string());
+        let genesis_b = Node::new_genesis("b".to_string(), 2, "metadata".to_string());
+        let a = genesis_a.content_id().unwrap();
+        let b = genesis_b.content_id().unwrap();
+        storage.put(&genesis_a).unwrap();
+        storage.put(&genesis_b).unwrap();
+        let a_child = put_child(&storage, a, a, 3);
+        put_child(&storage, b, b, 4);
+
+        let mut summaries = storage.summaries_by_genesis(&a).unwrap();
+        summaries.sort_by_key(|summary| summary.timestamp);
+
+        assert_eq!(
+            summaries,
+            vec![
+                NodeSummary {
+                    cid: a,
+                    parents: vec![],
+                    timestamp: 1,
+                },
+                NodeSummary {
+                    cid: a_child,
+                    parents: vec![a],
+                    timestamp: 3,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_summaries_by_genesis_unknown_genesis_is_empty() {
+        let temp_dir = tempdir().unwrap();
+        let storage = LeveldbNodeStorage::<String, String>::open(temp_dir.path());
+        let stored = create_test_node("stored");
+        storage.put(&stored).unwrap();
+
+        let unknown = create_test_node("unknown").content_id().unwrap();
+
+        assert!(storage.summaries_by_genesis(&unknown).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_delete_removes_genesis_index_entry() {
+        let temp_dir = tempdir().unwrap();
+        let storage = LeveldbNodeStorage::<String, String>::open(temp_dir.path());
+        let genesis = create_test_node("genesis");
+        let genesis_cid = genesis.content_id().unwrap();
+        storage.put(&genesis).unwrap();
+        let child = put_child(&storage, genesis_cid, genesis_cid, 2);
+
+        storage.delete(&child).unwrap();
+
+        let cids: Vec<Cid> = storage
+            .summaries_by_genesis(&genesis_cid)
+            .unwrap()
+            .into_iter()
+            .map(|summary| summary.cid)
+            .collect();
+        assert_eq!(cids, vec![genesis_cid]);
+    }
+
+    #[test]
+    fn test_aborted_batch_persists_neither_body_nor_index() {
+        let temp_dir = tempdir().unwrap();
+        let storage = LeveldbNodeStorage::<String, String>::open(temp_dir.path());
+        let node = create_test_node("aborted");
+        let cid = node.content_id().unwrap();
+
+        {
+            let _guard = storage.shared.begin_batch().unwrap();
+            storage.put(&node).unwrap();
+        }
+
+        assert!(storage.get(&cid).unwrap().is_none());
+        assert!(storage.summaries_by_genesis(&cid).unwrap().is_empty());
     }
 }

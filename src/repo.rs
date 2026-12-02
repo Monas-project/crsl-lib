@@ -191,19 +191,18 @@ where
 
     /// Return parent -> children adjacency for the specified genesis (DAG structure).
     pub fn branching_history(&self, genesis: &Cid) -> Result<HashMap<Cid, Vec<Cid>>> {
-        let nodes = self
+        let summaries = self
             .dag
-            .get_nodes_by_genesis(genesis)
+            .storage
+            .summaries_by_genesis(genesis)
             .map_err(CrdtError::Graph)?;
 
         let mut adjacency: HashMap<Cid, HashSet<Cid>> = HashMap::new();
-        for &cid in &nodes {
-            if let Some(node) = self.dag.get_node(&cid).map_err(CrdtError::Graph)? {
-                for parent in node.parents() {
-                    adjacency.entry(*parent).or_default().insert(cid);
-                }
-                adjacency.entry(cid).or_default();
+        for summary in summaries {
+            for parent in summary.parents {
+                adjacency.entry(parent).or_default().insert(summary.cid);
             }
+            adjacency.entry(summary.cid).or_default();
         }
 
         Ok(adjacency
@@ -714,8 +713,10 @@ mod tests {
     use crate::crdt::operation::{Operation, OperationType};
     use crate::crdt::storage::LeveldbStorage;
     use crate::graph::error::GraphError;
-    use crate::graph::storage::LeveldbNodeStorage;
-    use rusty_leveldb::{Status, StatusCode};
+    use crate::graph::storage::{
+        LeveldbNodeStorage, NodeSummary, GENESIS_INDEX_PREFIX, NODE_KEY_PREFIX,
+    };
+    use rusty_leveldb::{LdbIterator, Status, StatusCode};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tempfile::tempdir;
     use ulid::Ulid;
@@ -859,8 +860,11 @@ mod tests {
             self.inner.delete(content_id)
         }
 
-        fn get_node_map(&self) -> crate::graph::error::Result<HashMap<Cid, Vec<Cid>>> {
-            self.inner.get_node_map()
+        fn summaries_by_genesis(
+            &self,
+            genesis: &Cid,
+        ) -> crate::graph::error::Result<Vec<NodeSummary>> {
+            self.inner.summaries_by_genesis(genesis)
         }
     }
 
@@ -873,7 +877,7 @@ mod tests {
         }
     }
 
-    /// Counts full node scans so tests can pin how often a code path walks the whole DB.
+    /// Counts series lookups so tests can pin how often a code path reads the genesis index.
     struct ScanCountingNodeStorage<S> {
         inner: S,
         scans: Arc<AtomicUsize>,
@@ -897,9 +901,12 @@ mod tests {
             self.inner.delete(content_id)
         }
 
-        fn get_node_map(&self) -> crate::graph::error::Result<HashMap<Cid, Vec<Cid>>> {
+        fn summaries_by_genesis(
+            &self,
+            genesis: &Cid,
+        ) -> crate::graph::error::Result<Vec<NodeSummary>> {
             self.scans.fetch_add(1, Ordering::SeqCst);
-            self.inner.get_node_map()
+            self.inner.summaries_by_genesis(genesis)
         }
     }
 
@@ -910,6 +917,41 @@ mod tests {
         fn shared_leveldb(&self) -> Option<Arc<SharedLeveldb>> {
             self.inner.shared_leveldb()
         }
+    }
+
+    fn persisted_keys(storage: &impl SharedLeveldbAccess, prefix: u8) -> Vec<Vec<u8>> {
+        let shared = storage
+            .shared_leveldb()
+            .expect("test node storage is LevelDB-backed");
+        let mut iter = shared.db().new_iter().unwrap();
+        iter.seek(&[prefix]);
+        let mut keys = Vec::new();
+        while let Some((key, _)) = iter.current() {
+            if key.first() != Some(&prefix) {
+                break;
+            }
+            keys.push(key.to_vec());
+            iter.advance();
+        }
+        keys
+    }
+
+    fn persisted_node_cids(storage: &impl SharedLeveldbAccess) -> HashSet<Cid> {
+        persisted_keys(storage, NODE_KEY_PREFIX)
+            .iter()
+            .map(|key| Cid::try_from(&key[1..]).unwrap())
+            .collect()
+    }
+
+    fn assert_no_nodes_persisted(storage: &impl SharedLeveldbAccess) {
+        assert!(
+            persisted_keys(storage, NODE_KEY_PREFIX).is_empty(),
+            "no node body should be persisted"
+        );
+        assert!(
+            persisted_keys(storage, GENESIS_INDEX_PREFIX).is_empty(),
+            "no genesis index entry should be persisted"
+        );
     }
 
     type ScanCountingRepo = Repo<
@@ -1019,10 +1061,7 @@ mod tests {
             repo.state.get_operation(&op_id).unwrap().is_none(),
             "operation should not be persisted on failure"
         );
-        assert!(
-            repo.dag.storage.get_node_map().unwrap().is_empty(),
-            "dag should remain empty when node storage fails"
-        );
+        assert_no_nodes_persisted(&repo.dag.storage);
     }
 
     #[test]
@@ -1104,11 +1143,7 @@ mod tests {
         let result = repo.commit_operation(op);
         assert!(result.is_err());
 
-        let node_map = repo.dag.storage.get_node_map().unwrap();
-        assert!(
-            node_map.is_empty(),
-            "expected DAG to be empty after rollback, found {node_map:?}"
-        );
+        assert_no_nodes_persisted(&repo.dag.storage);
         assert!(
             repo.state.get_operation(&op_id).unwrap().is_none(),
             "operation was persisted despite failure"
@@ -1148,10 +1183,7 @@ mod tests {
             repo.state.get_operation(&op_id).unwrap().is_none(),
             "operation should not persist when batch commit fails"
         );
-        assert!(
-            repo.dag.storage.get_node_map().unwrap().is_empty(),
-            "dag should be rolled back when batch commit fails"
-        );
+        assert_no_nodes_persisted(&repo.dag.storage);
     }
 
     #[test]
@@ -1217,14 +1249,21 @@ mod tests {
             "rollback should leave only the original create and two branch updates"
         );
 
-        let node_map = repo.dag.storage.get_node_map().unwrap();
-        assert!(node_map.contains_key(&genesis));
-        assert!(node_map.contains_key(&branch1_cid));
-        assert!(node_map.contains_key(&branch2_cid));
+        let expected: HashSet<Cid> = [genesis, branch1_cid, branch2_cid].into();
         assert_eq!(
-            node_map.len(),
-            3,
-            "no additional DAG nodes should remain after rollback"
+            persisted_node_cids(&repo.dag.storage),
+            expected,
+            "no additional DAG node bodies should remain after rollback"
+        );
+        let indexed: HashSet<Cid> = repo
+            .dag
+            .get_nodes_by_genesis(&genesis)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            indexed, expected,
+            "no additional genesis index entries should remain after rollback"
         );
     }
     #[test]

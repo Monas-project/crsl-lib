@@ -1,6 +1,6 @@
 use crate::dasl::node::Node;
 use crate::graph::error::{GraphError, Result};
-use crate::graph::storage::NodeStorage;
+use crate::graph::storage::{NodeStorage, NodeSummary};
 use cid::Cid;
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
@@ -239,16 +239,12 @@ where
     }
 
     pub fn get_nodes_by_genesis(&self, genesis_id: &Cid) -> Result<Vec<Cid>> {
-        let mut result = Vec::new();
-        let node_map = self.storage.get_node_map()?;
-        for (cid, _) in node_map {
-            if let Some(node) = self.storage.get(&cid)? {
-                if cid == *genesis_id || node.genesis == Some(*genesis_id) {
-                    result.push(cid);
-                }
-            }
-        }
-        Ok(result)
+        Ok(self
+            .storage
+            .summaries_by_genesis(genesis_id)?
+            .into_iter()
+            .map(|summary| summary.cid)
+            .collect())
     }
 
     /// Check if adding an edge (new node with parents) would create a cycle
@@ -446,21 +442,17 @@ where
     ///
     /// Returns an error if node retrieval fails or an internal error occurs.
     pub fn calculate_latest(&self, genesis_id: &Cid) -> Result<Option<Cid>> {
-        let mut latest: Option<(Cid, u64)> = None;
-        for cid in self.heads(genesis_id)? {
-            let Some(node) = self.storage.get(&cid)? else {
-                continue;
-            };
-            let timestamp = node.timestamp();
-            let is_newer = match latest {
-                Some((_, best)) => timestamp > best,
+        let mut latest: Option<NodeSummary> = None;
+        for head in self.head_summaries(genesis_id)? {
+            let is_newer = match &latest {
+                Some(best) => head.timestamp > best.timestamp,
                 None => true,
             };
             if is_newer {
-                latest = Some((cid, timestamp));
+                latest = Some(head);
             }
         }
-        Ok(latest.map(|(cid, _)| cid))
+        Ok(latest.map(|head| head.cid))
     }
 
     /// Returns the heads of a genesis series: every node that no other node
@@ -474,23 +466,22 @@ where
     ///
     /// * `Vec<Cid>` - The head CIDs, empty if the series has no nodes
     pub fn heads(&self, genesis_id: &Cid) -> Result<Vec<Cid>> {
-        let nodes = self.get_nodes_by_genesis(genesis_id)?;
-        let node_set: HashSet<Cid> = nodes.iter().copied().collect();
-        let mut parents_within = HashSet::new();
-
-        for cid in &nodes {
-            if let Some(node) = self.storage.get(cid)? {
-                for parent in node.parents() {
-                    if node_set.contains(parent) {
-                        parents_within.insert(*parent);
-                    }
-                }
-            }
-        }
-
-        Ok(nodes
+        Ok(self
+            .head_summaries(genesis_id)?
             .into_iter()
-            .filter(|cid| !parents_within.contains(cid))
+            .map(|head| head.cid)
+            .collect())
+    }
+
+    fn head_summaries(&self, genesis_id: &Cid) -> Result<Vec<NodeSummary>> {
+        let summaries = self.storage.summaries_by_genesis(genesis_id)?;
+        let referenced_as_parent: HashSet<Cid> = summaries
+            .iter()
+            .flat_map(|summary| summary.parents.iter().copied())
+            .collect();
+        Ok(summaries
+            .into_iter()
+            .filter(|summary| !referenced_as_parent.contains(&summary.cid))
             .collect())
     }
 }
@@ -592,8 +583,28 @@ mod tests {
             Ok(())
         }
 
-        fn get_node_map(&self) -> Result<HashMap<Cid, Vec<Cid>>> {
-            Ok(self.edges.lock().unwrap().clone())
+        fn summaries_by_genesis(&self, genesis: &Cid) -> Result<Vec<NodeSummary>> {
+            let cids: Vec<Cid> = self.edges.lock().unwrap().keys().copied().collect();
+            let mut summaries = Vec::new();
+            for cid in cids {
+                let Some(node) = <Self as NodeStorage<P, M>>::get(self, &cid)? else {
+                    continue;
+                };
+                if node.genesis.unwrap_or(cid) == *genesis {
+                    summaries.push(NodeSummary {
+                        cid,
+                        parents: node.parents().to_vec(),
+                        timestamp: node.timestamp(),
+                    });
+                }
+            }
+            Ok(summaries)
+        }
+    }
+
+    impl MockStorage {
+        fn node_map(&self) -> HashMap<Cid, Vec<Cid>> {
+            self.edges.lock().unwrap().clone()
         }
     }
 
@@ -615,11 +626,7 @@ mod tests {
         storage.setup_graph(&[(cid_a, cid_b), (cid_b, cid_c), (cid_c, cid_d)]);
         let dag = TestDag::new(storage);
 
-        let node_map =
-            <MockStorage as NodeStorage<String, BTreeMap<String, String>>>::get_node_map(
-                &dag.storage,
-            )
-            .unwrap();
+        let node_map = dag.storage.node_map();
         let result = TestDag::detect_cycle_cid(&node_map);
 
         assert!(result.is_ok());
@@ -631,11 +638,7 @@ mod tests {
         let storage = MockStorage::new();
         let dag = TestDag::new(storage);
 
-        let node_map =
-            <MockStorage as NodeStorage<String, BTreeMap<String, String>>>::get_node_map(
-                &dag.storage,
-            )
-            .unwrap();
+        let node_map = dag.storage.node_map();
         let result = TestDag::detect_cycle_cid(&node_map);
 
         assert!(result.is_ok());
@@ -657,11 +660,7 @@ mod tests {
         storage.setup_graph(&edges);
         let dag = TestDag::new(storage);
 
-        let node_map =
-            <MockStorage as NodeStorage<String, BTreeMap<String, String>>>::get_node_map(
-                &dag.storage,
-            )
-            .unwrap();
+        let node_map = dag.storage.node_map();
         let result = TestDag::detect_cycle_cid(&node_map);
 
         assert!(result.is_ok());
@@ -696,11 +695,7 @@ mod tests {
         ]);
         let dag = TestDag::new(storage);
 
-        let node_map =
-            <MockStorage as NodeStorage<String, BTreeMap<String, String>>>::get_node_map(
-                &dag.storage,
-            )
-            .unwrap();
+        let node_map = dag.storage.node_map();
         let result = TestDag::detect_cycle_cid(&node_map);
 
         assert!(result.is_ok());
@@ -716,11 +711,7 @@ mod tests {
         storage.setup_graph(&[(cid_a, cid_b), (cid_b, cid_c), (cid_c, cid_a)]);
         let dag = TestDag::new(storage);
 
-        let node_map =
-            <MockStorage as NodeStorage<String, BTreeMap<String, String>>>::get_node_map(
-                &dag.storage,
-            )
-            .unwrap();
+        let node_map = dag.storage.node_map();
         let result = TestDag::detect_cycle_cid(&node_map);
 
         assert!(result.is_ok());
@@ -755,11 +746,7 @@ mod tests {
         ]);
         let dag = TestDag::new(storage);
 
-        let node_map =
-            <MockStorage as NodeStorage<String, BTreeMap<String, String>>>::get_node_map(
-                &dag.storage,
-            )
-            .unwrap();
+        let node_map = dag.storage.node_map();
         let result = TestDag::detect_cycle_cid(&node_map);
 
         assert!(result.is_ok());
@@ -790,11 +777,7 @@ mod tests {
         ]);
         let dag = TestDag::new(storage);
 
-        let node_map =
-            <MockStorage as NodeStorage<String, BTreeMap<String, String>>>::get_node_map(
-                &dag.storage,
-            )
-            .unwrap();
+        let node_map = dag.storage.node_map();
         let result = TestDag::detect_cycle_cid(&node_map);
 
         assert!(result.is_ok());
@@ -867,14 +850,8 @@ mod tests {
         let head_a = dag.calculate_latest(&cid_a).unwrap().unwrap();
         assert_eq!(head_a, cid_c);
 
-        // For cid_b, since it's not a genesis node, calculate_latest will look for nodes
-        // that have cid_b as their genesis. In this case, cid_c should be the latest.
-        // However, the current implementation might not work as expected for non-genesis nodes.
-        // Let's test what actually happens:
-        let head_b = dag.calculate_latest(&cid_b).unwrap();
-        // This might return None or cid_c depending on the implementation
-        // For now, let's just verify the test doesn't panic
-        assert!(head_b.is_some());
+        // cid_b is not a genesis, so it names no series.
+        assert_eq!(dag.calculate_latest(&cid_b).unwrap(), None);
     }
 
     // -------------------------------------------------------

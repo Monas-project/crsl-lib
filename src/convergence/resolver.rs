@@ -130,7 +130,7 @@ mod tests {
     use crate::crdt::error::CrdtError;
     use crate::dasl::node::Node;
     use crate::graph::error::{GraphError, Result as GraphResult};
-    use crate::graph::storage::NodeStorage;
+    use crate::graph::storage::{NodeStorage, NodeSummary};
     use multihash::Multihash;
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
@@ -173,12 +173,19 @@ mod tests {
             Ok(())
         }
 
-        fn get_node_map(&self) -> GraphResult<HashMap<Cid, Vec<Cid>>> {
-            let mut map = HashMap::new();
-            for (cid, node) in self.nodes.lock().unwrap().iter() {
-                map.insert(*cid, node.parents().to_vec());
-            }
-            Ok(map)
+        fn summaries_by_genesis(&self, genesis: &Cid) -> GraphResult<Vec<NodeSummary>> {
+            Ok(self
+                .nodes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(cid, node)| node.genesis.unwrap_or(**cid) == *genesis)
+                .map(|(cid, node)| NodeSummary {
+                    cid: *cid,
+                    parents: node.parents().to_vec(),
+                    timestamp: node.timestamp(),
+                })
+                .collect())
         }
     }
 
