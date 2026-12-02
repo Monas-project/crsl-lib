@@ -84,6 +84,20 @@ impl SharedLeveldb {
         slot.as_mut().map(f)
     }
 
+    /// Applies the edits together: into the active batch if there is one,
+    /// otherwise as a single atomic LevelDB write.
+    pub fn write_atomically<F>(&self, edits: F) -> Result<(), Status>
+    where
+        F: Fn(&mut WriteBatch),
+    {
+        if self.with_active_batch(&edits).is_none() {
+            let mut batch = WriteBatch::default();
+            edits(&mut batch);
+            self.db().write(batch, false)?;
+        }
+        Ok(())
+    }
+
     pub fn db(&self) -> MutexGuard<'_, Database> {
         self.db.lock().expect("Database lock poisoned")
     }

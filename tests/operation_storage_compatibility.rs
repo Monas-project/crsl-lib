@@ -25,8 +25,16 @@ fn key(id: Ulid) -> Vec<u8> {
     key.extend_from_slice(&id.to_bytes());
     key
 }
+fn genesis_index_key(genesis: u64, id: Ulid) -> Vec<u8> {
+    let mut key = vec![2];
+    key.extend(bincode::serde::encode_to_vec(genesis, bincode::config::standard()).unwrap());
+    key.extend_from_slice(&id.to_bytes());
+    key
+}
+// Records written before the genesis index existed are not listed by
+// load_operations; only the value encoding stays readable.
 #[test]
-fn reads_real_legacy_bincode_records_alongside_new_records() {
+fn reads_real_legacy_bincode_values_alongside_new_records() {
     let dir = tempfile::tempdir().unwrap();
     let db = SharedLeveldb::open(dir.path()).unwrap();
     let storage = LeveldbStorage::<u64, String>::new(db.clone());
@@ -42,6 +50,7 @@ fn reads_real_legacy_bincode_records_alongside_new_records() {
     };
     let bytes = bincode::serde::encode_to_vec(&old, bincode::config::standard()).unwrap();
     db.db().put(&key(id), &bytes).unwrap();
+    db.db().put(&genesis_index_key(42, id), &[]).unwrap();
     let old_read = storage.get_operation(&id).unwrap().unwrap();
     assert_eq!(old_read.node_metadata, None);
     assert_eq!(old_read.node_timestamp, Some(9));

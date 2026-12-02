@@ -2,7 +2,7 @@ use crate::dasl::node::Node;
 use crate::graph::error::{GraphError, Result};
 use crate::storage::{SharedLeveldb, SharedLeveldbAccess};
 use cid::Cid;
-use rusty_leveldb::{LdbIterator, WriteBatch};
+use rusty_leveldb::LdbIterator;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -88,23 +88,6 @@ impl<P, M> LeveldbNodeStorage<P, M> {
     fn decode_summary_value(raw: &[u8]) -> Result<(Vec<Cid>, u64)> {
         serde_cbor::from_slice(raw).map_err(|e| GraphError::NodeOperation(e.to_string()))
     }
-
-    /// Applies the edits together: into the active batch if there is one,
-    /// otherwise as a single atomic LevelDB write.
-    fn write_atomically<F>(&self, edits: F) -> Result<()>
-    where
-        F: Fn(&mut WriteBatch),
-    {
-        if self.shared.with_active_batch(&edits).is_none() {
-            let mut batch = WriteBatch::default();
-            edits(&mut batch);
-            self.shared
-                .db()
-                .write(batch, false)
-                .map_err(GraphError::Storage)?;
-        }
-        Ok(())
-    }
 }
 
 impl<P, M> SharedLeveldbAccess for LeveldbNodeStorage<P, M> {
@@ -142,10 +125,12 @@ where
         let body_key = Self::make_key(&cid);
         let index_key = Self::genesis_index_key(&cid, node.genesis);
         let index_value = Self::encode_summary_value(node.parents(), node.timestamp())?;
-        self.write_atomically(|batch| {
-            batch.put(&body_key, &bytes);
-            batch.put(&index_key, &index_value);
-        })
+        self.shared
+            .write_atomically(|batch| {
+                batch.put(&body_key, &bytes);
+                batch.put(&index_key, &index_value);
+            })
+            .map_err(GraphError::Storage)
     }
 
     fn delete(&self, cid: &Cid) -> Result<()> {
@@ -153,12 +138,14 @@ where
         let index_key = self
             .get(cid)?
             .map(|node| Self::genesis_index_key(cid, node.genesis));
-        self.write_atomically(|batch| {
-            batch.delete(&body_key);
-            if let Some(index_key) = &index_key {
-                batch.delete(index_key);
-            }
-        })
+        self.shared
+            .write_atomically(|batch| {
+                batch.delete(&body_key);
+                if let Some(index_key) = &index_key {
+                    batch.delete(index_key);
+                }
+            })
+            .map_err(GraphError::Storage)
     }
 
     fn summaries_by_genesis(&self, genesis: &Cid) -> Result<Vec<NodeSummary>> {
