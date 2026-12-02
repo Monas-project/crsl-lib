@@ -177,10 +177,7 @@ where
         let mut iter = self.shared.db().new_iter().map_err(CrdtError::Storage)?;
         iter.seek_to_first();
 
-        let mut key = Vec::new();
-        let mut value = Vec::new();
-        while iter.valid() {
-            iter.current(&mut key, &mut value);
+        while let Some((key, value)) = iter.current() {
             if key.first() == Some(&0x01) {
                 let op = Self::decode_operation(&value)?;
                 if op.genesis == *genesis {

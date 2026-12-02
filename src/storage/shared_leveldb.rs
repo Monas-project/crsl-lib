@@ -170,7 +170,7 @@ mod tests {
             .db()
             .get(key)
             .expect("value should exist after commit");
-        assert_eq!(stored.as_slice(), value);
+        assert_eq!(stored.as_ref(), value);
     }
 
     #[test]
