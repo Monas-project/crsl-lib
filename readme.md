@@ -96,11 +96,8 @@ of parents can opt out with `MergePolicy::requires_parent_payloads`.
 
 Replication must preserve `Operation::node_metadata` as well as the node
 timestamp. The metadata is the exact serialized value, not just a policy name;
-replacing it with local defaults can change the node's CID. Legacy operations
-without this field remain readable. Newly written LevelDB operations use a
-versioned storage format: this version reads old records, but older binaries
-cannot read the new records. Do not downgrade a database after writing with this
-version. Older replicas are not compatible with new custom-policy histories.
+replacing it with local defaults can change the node's CID. Older replicas are
+not compatible with new custom-policy histories.
 
 ## 🖥️ CLI Tool
 
