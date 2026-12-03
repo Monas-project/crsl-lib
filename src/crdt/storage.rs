@@ -12,6 +12,13 @@ use ulid::Ulid;
 // A distinct versioned envelope prevents truncated new metadata from ever
 // being accepted as a legacy operation with default policy metadata.
 const OPERATION_V1: &[u8] = b"CRSLop\x01";
+
+/// LevelDB namespace for operation bodies: `0x01 | ulid`.
+const OPERATION_KEY_PREFIX: u8 = 0x01;
+/// LevelDB namespace for the per-genesis index: `0x02 | bincode(genesis) | ulid`.
+/// bincode output is self-delimiting, so one genesis never matches as a prefix of another.
+const OPERATION_GENESIS_INDEX_PREFIX: u8 = 0x02;
+const ULID_LEN: usize = 16;
 type LegacyOperation<ContentId, T> = (
     Ulid,
     ContentId,
@@ -57,12 +64,55 @@ impl<ContentId, T> LeveldbStorage<ContentId, T> {
         }
     }
 
-    /// Builds the LevelDB key prefix used for operations (`0x01` namespace).
+    /// Builds the LevelDB key for an operation body.
     fn make_key(id: &Ulid) -> Vec<u8> {
-        let mut key = Vec::with_capacity(1 + 16);
-        key.push(0x01);
+        let mut key = Vec::with_capacity(1 + ULID_LEN);
+        key.push(OPERATION_KEY_PREFIX);
         key.extend_from_slice(id.to_bytes().as_ref());
         key
+    }
+
+    fn genesis_index_prefix(genesis: &ContentId) -> Result<Vec<u8>>
+    where
+        ContentId: serde::Serialize,
+    {
+        let mut prefix = vec![OPERATION_GENESIS_INDEX_PREFIX];
+        prefix.extend(bincode::serde::encode_to_vec(
+            genesis,
+            bincode::config::standard(),
+        )?);
+        Ok(prefix)
+    }
+
+    fn genesis_index_key(genesis: &ContentId, id: &Ulid) -> Result<Vec<u8>>
+    where
+        ContentId: serde::Serialize,
+    {
+        let mut key = Self::genesis_index_prefix(genesis)?;
+        key.extend_from_slice(id.to_bytes().as_ref());
+        Ok(key)
+    }
+
+    /// Operation ids indexed under `genesis`, in ascending ULID order.
+    fn indexed_operation_ids(&self, genesis: &ContentId) -> Result<Vec<Ulid>>
+    where
+        ContentId: serde::Serialize,
+    {
+        let prefix = Self::genesis_index_prefix(genesis)?;
+        let mut iter = self.shared.db().new_iter().map_err(CrdtError::Storage)?;
+        iter.seek(&prefix);
+        let mut ids = Vec::new();
+        while let Some((key, _)) = iter.current() {
+            let Some(id_bytes) = key.strip_prefix(prefix.as_slice()) else {
+                break;
+            };
+            let id_bytes: [u8; ULID_LEN] = id_bytes
+                .try_into()
+                .map_err(|_| CrdtError::Internal("Malformed operation genesis index key".into()))?;
+            ids.push(Ulid::from_bytes(id_bytes));
+            iter.advance();
+        }
+        Ok(ids)
     }
 
     /// Serialises an operation into the binary format persisted in LevelDB.
@@ -120,30 +170,6 @@ impl<ContentId, T> LeveldbStorage<ContentId, T> {
         }
         Ok(op)
     }
-
-    /// Writes value bytes either to the active batch or directly to the DB.
-    fn put_bytes(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        if self
-            .shared
-            .with_active_batch(|batch| batch.put(key, value))
-            .is_none()
-        {
-            self.shared.db().put(key, value)?;
-        }
-        Ok(())
-    }
-
-    /// Deletes the given key, respecting an active batch if present.
-    fn delete_key(&self, key: &[u8]) -> Result<()> {
-        if self
-            .shared
-            .with_active_batch(|batch| batch.delete(key))
-            .is_none()
-        {
-            self.shared.db().delete(key)?;
-        }
-        Ok(())
-    }
 }
 
 impl<ContentId, T> SharedLeveldbAccess for LeveldbStorage<ContentId, T> {
@@ -166,31 +192,27 @@ where
         self.shared.begin_batch()
     }
 
+    /// Writes the operation and its genesis index entry together.
     fn save_operation(&self, op: &Operation<ContentId, T>) -> Result<()> {
         let key = Self::make_key(&op.id);
         let value = Self::encode_operation(op)?;
-        self.put_bytes(&key, &value)
+        let index_key = Self::genesis_index_key(&op.genesis, &op.id)?;
+        self.shared.write_atomically(|batch| {
+            batch.put(&key, &value);
+            batch.put(&index_key, &[]);
+        })?;
+        Ok(())
     }
 
     fn load_operations(&self, genesis: &ContentId) -> Result<Vec<Operation<ContentId, T>>> {
-        let mut result = Vec::new();
-        let mut iter = self.shared.db().new_iter().map_err(CrdtError::Storage)?;
-        iter.seek_to_first();
-
-        let mut key = Vec::new();
-        let mut value = Vec::new();
-        while iter.valid() {
-            iter.current(&mut key, &mut value);
-            if key.first() == Some(&0x01) {
-                let op = Self::decode_operation(&value)?;
-                if op.genesis == *genesis {
-                    result.push(op);
-                }
-            }
-            iter.advance();
-        }
-
-        Ok(result)
+        self.indexed_operation_ids(genesis)?
+            .iter()
+            .map(|id| {
+                self.get_operation(id)?.ok_or_else(|| {
+                    CrdtError::Internal(format!("Indexed operation {id} has no stored record"))
+                })
+            })
+            .collect()
     }
 
     fn get_operation(&self, op_id: &Ulid) -> Result<Option<Operation<ContentId, T>>> {
@@ -203,7 +225,17 @@ where
 
     fn delete_operation(&self, op_id: &Ulid) -> Result<()> {
         let key = Self::make_key(op_id);
-        self.delete_key(&key)
+        let index_key = self
+            .get_operation(op_id)?
+            .map(|op| Self::genesis_index_key(&op.genesis, op_id))
+            .transpose()?;
+        self.shared.write_atomically(|batch| {
+            batch.delete(&key);
+            if let Some(index_key) = &index_key {
+                batch.delete(index_key);
+            }
+        })?;
+        Ok(())
     }
 }
 
@@ -288,5 +320,63 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert!(all.contains(&op_a));
         assert!(all.contains(&op_b));
+    }
+
+    #[test]
+    fn load_operations_returns_only_its_genesis_in_id_order() {
+        let (storage, _dir) = setup_storage();
+        // 1, 2 and 300 have bincode encodings of different widths.
+        let mut target = Vec::new();
+        for i in 0..3 {
+            let op = make_op(1, &format!("target-{i}"));
+            storage.save_operation(&op).unwrap();
+            target.push(op);
+            storage.save_operation(&make_op(2, "other")).unwrap();
+            storage.save_operation(&make_op(300, "wide")).unwrap();
+        }
+        target.sort_by_key(|op| op.id);
+
+        assert_eq!(storage.load_operations(&DummyContentId(1)).unwrap(), target);
+        assert_eq!(
+            storage.load_operations(&DummyContentId(300)).unwrap().len(),
+            3
+        );
+        assert!(storage
+            .load_operations(&DummyContentId(3))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn delete_operation_removes_index_entry() {
+        let (storage, _dir) = setup_storage();
+        let kept = make_op(7, "kept");
+        let deleted = make_op(7, "deleted");
+        storage.save_operation(&kept).unwrap();
+        storage.save_operation(&deleted).unwrap();
+
+        storage.delete_operation(&deleted.id).unwrap();
+
+        assert_eq!(
+            storage.load_operations(&DummyContentId(7)).unwrap(),
+            vec![kept]
+        );
+    }
+
+    #[test]
+    fn aborted_batch_persists_neither_operation_nor_index() {
+        let (storage, _dir) = setup_storage();
+        let op = make_op(11, "aborted");
+
+        {
+            let _guard = storage.begin_batch().unwrap();
+            storage.save_operation(&op).unwrap();
+        }
+
+        assert!(storage.get_operation(&op.id).unwrap().is_none());
+        assert!(storage
+            .load_operations(&DummyContentId(11))
+            .unwrap()
+            .is_empty());
     }
 }

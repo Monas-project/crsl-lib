@@ -10,18 +10,15 @@ use crsl_lib::{
     graph::{
         dag::DagGraph,
         error::{GraphError, Result},
-        storage::{LeveldbNodeStorage, NodeStorage},
+        storage::{LeveldbNodeStorage, NodeStorage, NodeSummary},
     },
     repo::Repo,
     storage::{SharedLeveldb, SharedLeveldbAccess},
 };
 use rusty_leveldb::{Status, StatusCode};
-use std::{
-    collections::HashMap,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
 };
 
 struct ReadFault {
@@ -50,7 +47,7 @@ impl NodeStorage<String, ContentMetadata> for ReadFault {
     fn delete(&self, cid: &Cid) -> Result<()> {
         self.inner.delete(cid)
     }
-    fn get_node_map(&self) -> Result<HashMap<Cid, Vec<Cid>>> {
+    fn summaries_by_genesis(&self, genesis: &Cid) -> Result<Vec<NodeSummary>> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         if call == self.fail_at.load(Ordering::SeqCst) {
             return Err(GraphError::Storage(Status::new(
@@ -58,8 +55,7 @@ impl NodeStorage<String, ContentMetadata> for ReadFault {
                 "review read failure",
             )));
         }
-        let map = self.inner.get_node_map()?;
-        Ok(map)
+        self.inner.summaries_by_genesis(genesis)
     }
 }
 
@@ -89,17 +85,8 @@ fn merge_heads_propagates_read_errors() {
     assert_eq!(repo.merge_heads(&genesis).unwrap(), Some(genesis));
 
     repo.dag.storage.arm(1);
-    let first = repo.merge_heads(&genesis);
-    assert!(matches!(
-        first,
-        Err(crsl_lib::crdt::error::CrdtError::Graph(
-            GraphError::Storage(_)
-        ))
-    ));
-
-    repo.dag.storage.arm(2);
     let result = repo.merge_heads(&genesis);
-    assert_eq!(repo.dag.storage.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(repo.dag.storage.calls.load(Ordering::SeqCst), 1);
     assert!(
         matches!(
             result,
